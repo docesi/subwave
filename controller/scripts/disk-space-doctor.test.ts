@@ -45,11 +45,17 @@ test('free space finding: skip when the probe answers null', async () => {
   assert.equal(f?.detail, 'statfs unavailable');
 });
 
-// Documented fail-safe (spec §6.2): a NaN/zero-total probe reads 'ok',
-// never 'warn' — doctor must not false-alarm on broken statfs data.
-test('free space finding: NaN probe data is ok, never warn', async () => {
+// Documented edge (JONO 172(2), spec 172 §6.0 option A): a non-finite
+// probe answer is 'skip', not a misleading green 'ok' — the default probe
+// already maps non-finite statfs data to null → skip, and the injected
+// path now lands in the same state. diskWarnDecision(NaN, …) itself stays
+// 'ok' (pinned in disk-space-guard.test.ts); only the checkStorage edge
+// changed.
+test('free space finding: NaN probe data is skip, never warn or ok', async () => {
   const findings = await checkStorage(space(Number.NaN, 100 * GIB));
-  assert.equal(findings.find(x => x.label === 'free space')?.status, 'ok');
+  const f = findings.find(x => x.label === 'free space');
+  assert.equal(f?.status, 'skip');
+  assert.equal(f?.detail, 'probe returned non-finite values');
 });
 
 test('scheduler cleanup() awaits diskSpaceTick inside its own try/catch', () => {
@@ -66,6 +72,11 @@ test('scheduler cleanup() awaits diskSpaceTick inside its own try/catch', () => 
   assert.ok(tryAt >= 0 && catchAt > tickAt, 'tick must sit inside a try/catch');
   assert.ok(cleanupBody.slice(catchAt).includes('Disk space check failed'),
     'tick failure must be caught and logged, not thrown');
+  // JONO 172(4): the text checks above can pass with the call outside the
+  // try — pin the structure too. `[^}]*` stops at the first brace, so keep
+  // the lastIndexOf pairing alongside (spec 172 §6 #4).
+  assert.ok(/try\s*\{[^}]*await diskSpaceTick\(/.test(cleanupBody),
+    'diskSpaceTick must be awaited inside the try block');
 });
 
 after(async () => {
