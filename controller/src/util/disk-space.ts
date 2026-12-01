@@ -15,6 +15,13 @@
 // trip the warn — still only a log line, but the threshold may need
 // raising there. Bucket-backed "disks" (AEA cloud) may fail statfs
 // entirely → fail-open, no false warn.
+//
+// The warn state (`warned`/`lastWarnAt`) is process-global by design:
+// one controller process serves exactly one station — STATE_DIR is
+// resolved once at boot and a station switch restarts the process — and
+// the warn line carries STATE_DIR, which names the station dir in
+// multi-station installs. Revisit if a process ever serves multiple
+// stations (JONO 171).
 
 import { statfs } from 'node:fs/promises';
 import { STATE_DIR } from '../config.js';
@@ -80,10 +87,12 @@ export function diskWarnDecision(freeBytes: number, totalBytes: number): 'warn' 
   return freeBytes < threshold ? 'warn' : 'ok';
 }
 
+// Process-global warn state — safe because one process = one station
+// (see the header note); pinned by scripts/disk-space-station.test.ts.
 let warned = false;
 let lastWarnAt = 0;
 
-/** Test hook: the warn state is module-level, so tests reset between cases. */
+/** Test hook: clears every piece of warn state; extend when the shape changes. */
 export function resetDiskSpaceGuardForTests(): void {
   warned = false;
   lastWarnAt = 0;
