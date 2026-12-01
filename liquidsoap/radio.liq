@@ -51,6 +51,7 @@ starve_tmp_dir = ensure_tmp_dir("#{state_dir}/tmp/starve")
 voice_tmp_dir = ensure_tmp_dir("#{state_dir}/tmp/voice")
 intro_tmp_dir = ensure_tmp_dir("#{state_dir}/tmp/intro")
 jingle_overlay_tmp_dir = ensure_tmp_dir("#{state_dir}/tmp/jingle-overlay")
+archive_idle_tmp_dir = ensure_tmp_dir("#{state_dir}/tmp/archive-idle")
 
 # MUSIC STARVE GUARD (#1300 bug 7) — the latch only; its tick is registered far
 # below, after idle_mode exists. Declared here because the jingles gate reads it
@@ -2297,15 +2298,40 @@ radio = smooth_add(
   special=sfx_bed
 )
 
+# PROGRAMME — the pre-idle-gate programme source. The hourly archive taps THIS
+# (post-limiter, pre-gate): the idle gate only silences the broadcast mounts,
+# while the archive keeps recording what the programme would have aired, so a
+# "Kuuntele uudelleen" replay of an idle hour is not -91 dB silence.
+programme = radio
+
+# BROADCAST BUS — masters preserved; the brick-wall limiter (20:1 at -1 dBFS) is
+# the ONLY processing. A -14 LUFS normaliser, stereo widener and bus compressor
+# were all removed for reshaping the masters. The limiter stays because MP3
+# encoding generates inter-sample peaks ~0.5-1 dB over the source, so modern
+# masters (~-0.3 dBFS TP) would clip decoders. Typically 0 dB of reduction.
+# It sits BEFORE the idle gate so the archive records the limited signal too —
+# same order the broadcast chain always had (gate → limiter → metadata), just
+# with the limiter applied to the programme the gate selects.
+programme = compress(
+  attack=1.0,
+  release=80.0,
+  threshold=-1.0,
+  ratio=20.0,
+  knee=0.5,
+  gain=0.0,
+  programme
+)
+
 # Neither the jingle rotate nor the emergency dead-air fallback can sit here —
 # see the JINGLES and SAFETY blocks above (#1300 bug 7).
 
 # IDLE GATE — silence the programme while nobody is listening. The controller
 # flips idle_mode over telnet (idle_on/idle_off): the switch selects
-# idle_silence and the chain above stops being pulled, frozen mid-track. Mounts
-# STAY UP serving near-silence (contrast stream_off, which tears them down), so
-# playback resumes where it froze. Not persisted — a mixer restart comes back
-# live and the controller re-asserts idle if the room is still empty.
+# idle_silence and the chain above stops being pulled, frozen mid-track ON THE
+# MOUNTS. Mounts STAY UP serving near-silence (contrast stream_off, which
+# tears them down), so broadcast playback resumes where it froze. Not
+# persisted — a mixer restart comes back live and the controller re-asserts
+# idle if the room is still empty.
 #
 # ~-86 dB (1-2 LSB at 16-bit) instead of blank(): %ogg(%flac) collapses pure
 # digital zeros to SUBFRAME_CONSTANT frames (measured 1.6 kbps, 0 mid-stream
@@ -2324,11 +2350,19 @@ radio = smooth_add(
 # its connection woke (the web player never tunes FLAC, so idleSkip cannot
 # shed it). Dither loud enough to close the gap would be audible: each 6 dB
 # adds only ~88 kbps.
+#
+# The ARCHIVE does not see this gate: output.file taps `programme`, so the
+# programme keeps playing and idle hours still record the coast (auto.m3u
+# keeps rotating — the controller no longer defers its refresh while idle).
+# Trade-off vs #1066: Navidrome downloads, decode and cross/duck processing
+# run 24/7 again; LLM/TTS stay behind the gatedListenerCount port.
+# now-playing.json and the ICY title keep advancing while idle — that is the
+# archive's truth; the mounts' truth is the dither.
 idle_silence = amplify(id="idle_silence", override=null, 0.00005, noise())
 radio = switch(
   id="idle_gate",
   track_sensitive=false,
-  [({idle_mode()}, idle_silence), ({true}, radio)]
+  [({idle_mode()}, idle_silence), ({true}, programme)]
 )
 
 # blank.skip was REMOVED here (#660): with no music in the chain it busy-loops
@@ -2348,8 +2382,11 @@ radio = switch(
 # The window IS the "a jingle may cover a brief hiccup" behaviour — the chain is
 # legitimately not-ready while a request resolves at a boundary (bounded by the
 # controller's SKIP_COMMIT_WAIT_MS = 20s). Recovery is unconditional: any tick
-# that sees the source ready clears the latch. Suppressed while the idle gate
-# holds the programme frozen, and entering idle clears the latch outright.
+# that sees the source ready clears the latch. Suppressed while idle — the
+# mounts are silent anyway and music_starved is a broadcast-health signal —
+# and entering idle clears the latch outright. The archive keeps pulling
+# `programme` through idle, so a starved music chain still shows up there as
+# the emergency loop; that residual is accepted (#158, DF §9.6).
 STARVE_GRACE_SEC = 30.0
 STARVE_SAMPLE_SEC = 1.0
 
@@ -2427,22 +2464,6 @@ thread.run(every=STARVE_SAMPLE_SEC, fun () -> begin
     end
   end
 end)
-
-# BROADCAST BUS — masters preserved; the brick-wall limiter (20:1 at -1 dBFS) is
-# the ONLY processing. A -14 LUFS normaliser, stereo widener and bus compressor
-# were all removed for reshaping the masters. The limiter stays because MP3
-# encoding generates inter-sample peaks ~0.5-1 dB over the source, so modern
-# masters (~-0.3 dBFS TP) would clip decoders. Typically 0 dB of reduction.
-
-radio = compress(
-  attack=1.0,
-  release=80.0,
-  threshold=-1.0,
-  ratio=20.0,
-  knee=0.5,
-  gain=0.0,
-  radio
-)
 
 # METADATA — ICY title driven explicitly from the pre-cross on_meta hook so it
 # matches now-playing.json. BOTH operators are load-bearing:
@@ -2715,23 +2736,24 @@ def make_stream_outputs() =
   # Hourly archive. A second MP3 encoder running 24/7 is the biggest CPU cost in
   # the broadcast container, so the whole output is guarded. Built in here so it
   # follows the on-air lifecycle — off air stops the recording, rather than
-  # writing hourly files of the emergency loop.
+  # writing hourly files of the emergency loop. It taps `programme`, the
+  # PRE-idle-gate source: idle hours record the coast, not digital silence.
   archive_shutdown =
     if archive_enabled() then
       br = archive_bitrate()
       arch_out =
         if br <= 64 then
-          output.file(%mp3(bitrate=64), fallible=true, reopen_when={0m0s}, archive_path, radio)
+          output.file(%mp3(bitrate=64), fallible=true, reopen_when={0m0s}, archive_path, programme)
         elsif br <= 96 then
-          output.file(%mp3(bitrate=96), fallible=true, reopen_when={0m0s}, archive_path, radio)
+          output.file(%mp3(bitrate=96), fallible=true, reopen_when={0m0s}, archive_path, programme)
         elsif br <= 128 then
-          output.file(%mp3(bitrate=128), fallible=true, reopen_when={0m0s}, archive_path, radio)
+          output.file(%mp3(bitrate=128), fallible=true, reopen_when={0m0s}, archive_path, programme)
         elsif br <= 160 then
-          output.file(%mp3(bitrate=160), fallible=true, reopen_when={0m0s}, archive_path, radio)
+          output.file(%mp3(bitrate=160), fallible=true, reopen_when={0m0s}, archive_path, programme)
         elsif br <= 192 then
-          output.file(%mp3(bitrate=192), fallible=true, reopen_when={0m0s}, archive_path, radio)
+          output.file(%mp3(bitrate=192), fallible=true, reopen_when={0m0s}, archive_path, programme)
         else
-          output.file(%mp3(bitrate=320), fallible=true, reopen_when={0m0s}, archive_path, radio)
+          output.file(%mp3(bitrate=320), fallible=true, reopen_when={0m0s}, archive_path, programme)
         end
       arch_out.shutdown
     else
@@ -2767,6 +2789,32 @@ def stream_down() =
     if file.exists("#{state_dir}/now-playing.json") then
       file.remove("#{state_dir}/now-playing.json")
     end
+  end
+end
+
+# ARCHIVE-IDLE MARKERS — one small JSON per REAL idle transition, so which
+# hours the archive recorded as programme vs. which sat inside an idle window
+# stays auditable on disk: archive-idle/<unixtime>-<event>.json with {t, event}.
+# Written only when idle_mode actually flips — idle_on/idle_off are idempotent
+# commands and must not pile up duplicate markers. Fail-soft like the starve
+# marker: a bad state mount must never take a server command down with it.
+archive_idle_dir = "#{state_dir}/archive-idle"
+
+def write_archive_idle_marker(event) =
+  try
+    # install -d is idempotent and pins 0700 on the marker dir; file.write
+    # honours the process umask, so chmod 0600 after the atomic rename.
+    process.run(timeout=5., "install -d -m 0700 #{process.quote(archive_idle_dir)}")
+    marker_path = "#{archive_idle_dir}/#{int_of_float(time())}-#{event}.json"
+    file.write(
+      data=json.stringify(compact=true, { t = time(), event = event }),
+      atomic=true,
+      temp_dir=archive_idle_tmp_dir,
+      marker_path
+    )
+    process.run(timeout=5., "chmod 600 #{process.quote(marker_path)}")
+  catch err do
+    log(label="subwave", "archive-idle marker write failed (#{err})")
   end
 end
 
@@ -2844,6 +2892,7 @@ server.register(
   fun(_) -> begin
     if not idle_mode() then
       log("Idle gate ON via server command — programme paused, mounts stay up")
+      write_archive_idle_marker("idle_on")
     end
     cancel_jingle_overlay()
     idle_mode := true
@@ -2858,6 +2907,7 @@ server.register(
   fun(_) -> begin
     if idle_mode() then
       log("Idle gate OFF via server command — programme resumed")
+      write_archive_idle_marker("idle_off")
     end
     cancel_jingle_overlay()
     idle_mode := false

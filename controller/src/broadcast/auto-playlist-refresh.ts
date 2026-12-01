@@ -1,12 +1,17 @@
 // Serialize all fallback writers, retaining only a need to rebuild, never a
 // snapshot of a show that may have ended while the programme was paused.
 // 'unreloaded': written, but the mixer did not confirm the reload.
+// 'deferred': the build itself declined to publish (policy drift mid-build);
+// the request stays pending for the next flush.
+//
+// There is deliberately NO idle gate here (#158): the hourly archive taps the
+// pre-idle-gate programme, so the coast (auto.m3u) is the archive's only music
+// source during idle windows — deferring its refresh would let it drain into
+// the dead-air emergency loop. Idle silences the mounts, not the programme.
 export type RefreshResult = 'refreshed' | 'unreloaded' | 'deferred';
 
-export function createAutoPlaylistRefresh({ isIdle, build, onDeferred = () => {} }: {
-  isIdle: () => boolean;
-  build: (canPublish: () => boolean) => Promise<RefreshResult>;
-  onDeferred?: () => void;
+export function createAutoPlaylistRefresh({ build }: {
+  build: () => Promise<RefreshResult>;
 }) {
   let pending = false;
   let tail: Promise<unknown> = Promise.resolve();
@@ -14,22 +19,19 @@ export function createAutoPlaylistRefresh({ isIdle, build, onDeferred = () => {}
   let activeRequests = 0;
 
   function defer(): RefreshResult {
-    if (!pending) onDeferred();
     pending = true;
     return 'deferred';
   }
 
   function request({ automatic }: { automatic: boolean }): Promise<RefreshResult> {
-    if (automatic && isIdle()) return Promise.resolve(defer());
     if (automatic && queuedAutomatic) return queuedAutomatic;
     activeRequests++;
     const run = tail.then(async (): Promise<RefreshResult> => {
       if (automatic) queuedAutomatic = null;
-      if (automatic && isIdle()) return defer();
       const wasPending = pending;
       pending = false;
       try {
-        const result = await build(() => !automatic || !isIdle());
+        const result = await build();
         if (result === 'deferred') return defer();
         return result;
       } catch (err) {
@@ -43,7 +45,7 @@ export function createAutoPlaylistRefresh({ isIdle, build, onDeferred = () => {}
   }
 
   async function flushPending(): Promise<void> {
-    if (pending && !isIdle()) await request({ automatic: true });
+    if (pending) await request({ automatic: true });
   }
 
   return { request, flushPending, isBusy: () => activeRequests > 0 };
