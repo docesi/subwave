@@ -45,6 +45,7 @@ import * as djAgent from './dj-agent.js';
 import * as programme from './programme.js';
 import { cleanupOldVoices } from '../audio/tts.js';
 import { cleanupPauseTalkSilence } from '../audio/wav-silence.js';
+import { diskSpaceTick } from '../util/disk-space.js';
 import { warmHeavy } from '../audio/ttsHeavyClient.js';
 import { shouldFire } from './dj-gate.js';
 import { speakClockAllowed, stationIdDaypartStamp } from './clock-policy.js';
@@ -1337,6 +1338,13 @@ async function cleanup() {
   } catch (err) {
     queue.log('error', `Transition clip sweep failed: ${err.message}`);
   }
+  // Free-space watch (#161): warn-only, deletes nothing. Its own try/catch so
+  // a guard bug can never take the retention sweep down with it.
+  try {
+    await diskSpaceTick((kind, message) => queue.log(kind, message));
+  } catch (err) {
+    queue.log('error', `Disk space check failed: ${err.message}`);
+  }
 }
 
 // Nightly health check: caches the doctor assessment so the admin badge is
@@ -1745,6 +1753,17 @@ export function startScheduler() {
     queue.log('scheduler', '[skills] station timezone changed — re-registering skill crons');
     syncSkillCrons();
   });
+
+  // Keep-forever archive (retentionDays=0) is a legitimate upgrade-guard
+  // value, but silent eternity is not: one warn line at boot, not hourly.
+  try {
+    const arch = settings.get().archive;
+    if (arch?.enabled === true && arch.retentionDays === 0) {
+      queue.log('warn', 'Archive retention is keep-forever (retentionDays=0); ~1.4 GB/day growth. Set archive.retentionDays to bound disk use.');
+    }
+  } catch {
+    // settings not loaded — nothing to warn about.
+  }
 
   queue.log('scheduler', `Scheduler started · auto-playlist: ${refreshCron} · cleanup: 2 * * * * · skills: ${skillCatalog().map((s: any) => s.name).join(', ')}`);
 }
