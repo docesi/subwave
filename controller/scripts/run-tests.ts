@@ -56,6 +56,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
 import { parseRunArgs, type RunArgs } from './test-utils/run-args.js';
 import { STATE_DIR_PREFIX, sweepStaleStateDirs } from './test-utils/stale-state-dirs.js';
+import { checkTestEnv } from './test-utils/env-preflight.js';
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
 
@@ -77,6 +78,21 @@ const files = readdirSync(scriptsDir)
 if (files.length === 0) {
   console.error(filter ? `No test files match "${filter}".` : 'No *.test.ts files found.');
   process.exit(1);
+}
+
+// Advisory env preflight (test-utils/env-preflight.ts): names missing host
+// deps up front so their tests' skips/fails read as environment gaps. Warning
+// only — it never changes the exit code, and a probe failure is swallowed so
+// the suite runs exactly as before.
+try {
+  const notes = checkTestEnv().warnings();
+  if (notes.length > 0) {
+    console.log('Test environment notes (warnings only — the suite still runs):');
+    for (const note of notes) console.log(`  ! ${note}`);
+    console.log('');
+  }
+} catch {
+  // Preflight is advisory; never block the suite on it.
 }
 
 console.log(`Running ${files.length} test file(s)${filter ? ` matching "${filter}"` : ''}${jobs > 1 ? `, ${jobs} at a time` : ''}:\n`);

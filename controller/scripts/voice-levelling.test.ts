@@ -17,7 +17,9 @@ const tts = await import('../src/audio/tts.js');
 const remote = await import('../src/audio/remoteTts.js');
 const ffmpeg = spawnSync('/bin/sh', ['-c', 'command -v ffmpeg']);
 const realFfmpeg = String(ffmpeg.stdout).trim();
-const audioTest = { skip: realFfmpeg ? false : 'ffmpeg not installed' };
+// timeout is the backstop so one stuck ffmpeg run cannot hold the whole suite;
+// the audio tests themselves are split so each stays well under it.
+const audioTest = { skip: realFfmpeg ? false : 'ffmpeg not installed', timeout: 60_000 };
 const fixture = join(root, 'quiet.wav');
 const capture = join(root, 'ffmpeg.log');
 const originalPath = process.env.PATH;
@@ -38,7 +40,7 @@ test.before(async () => {
   if (!realFfmpeg) return;
   const made = spawnSync(realFfmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
     'sine=frequency=220:duration=3', '-af', 'volume=-5dB', '-ar', '44100', '-ac', '1', '-y', fixture]);
-  assert.equal(made.status, 0, String(made.stderr));
+  assert.equal(made.status, 0, `ffmpeg could not build the test fixture (needs lavfi and ebur128): ${String(made.stderr)}`);
   const bin = join(root, 'bin');
   mkdirSync(bin);
   writeFileSync(join(bin, 'ffmpeg'), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$SUBWAVE_TEST_FFMPEG_LOG"\nexec "$SUBWAVE_TEST_REAL_FFMPEG" "$@"\n', { mode: 0o755 });
@@ -50,6 +52,10 @@ test.before(async () => {
     : new Response(readFileSync(fixture), { headers: { 'content-type': 'audio/wav' } });
   await coldLoad();
   await remote.refresh();
+  // Measure the shared fixture once here: clip-level.ts caches the figure per
+  // path, so the split audio tests below reuse it instead of each paying an
+  // ffmpeg ebur128 run (the cold-load case alone used to take ~21 s).
+  await measureClipLevel(fixture);
 });
 
 test.after(() => {
@@ -108,8 +114,7 @@ test('OFF skips the render-time ebur128 pass; true measures, including the combi
 });
 
 test('cold-loaded absent, malformed and false preserve the exact old URI despite a cached trim', audioTest, async () => {
-  await measureClipLevel(fixture);
-  assert.ok(levelTrimDb(fixture) > 6);
+  assert.ok(levelTrimDb(fixture) > 6, 'the fixture did not measure — is ffmpeg ebur128 missing?');
   for (const value of [undefined, 'true', false]) {
     await coldLoad(value);
     const handoff = join(root, 'say-off.txt');
@@ -119,6 +124,11 @@ test('cold-loaded absent, malformed and false preserve the exact old URI despite
     });
     assert.equal(readFileSync(handoff, 'utf8'), voiceUri(fixture, 6, id));
   }
+});
+
+// Split from the cold-load case above: it pays its own settings round-trips,
+// and keeping it separate keeps each audio test far below its timeout.
+test('turning levelling off after on restores the zero-gain URI', audioTest, async () => {
   await settings.update({ tts: { voiceLevelling: true } });
   await settings.update({ tts: { voiceLevelling: false } });
   const handoff = join(root, 'say-disabled.txt');
@@ -131,7 +141,6 @@ test('cold-loaded absent, malformed and false preserve the exact old URI despite
 // Last in the file: an exchange holds the shared voice chain for its playback,
 // which would make every later airVoice here wait it out.
 test('an exchange line is levelled exactly as a single clip is', audioTest, async () => {
-  await measureClipLevel(fixture);
   for (const on of [true, false]) {
     await settings.update({ tts: { voiceLevelling: on } });
     const handoff = join(root, `say-exchange-${on}.txt`);

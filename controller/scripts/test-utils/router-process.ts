@@ -16,13 +16,20 @@ export interface RouterProcess {
   stop(): void;
 }
 
-export async function startRouterProcess(routerDir: string, env: Record<string, string> = {}): Promise<RouterProcess> {
-  if (!existsSync(join(ROUTER_ROOT, 'node_modules', 'tsx'))) {
-    throw new Error('router dependencies are missing — run `npm --prefix router install` first');
+export async function startRouterProcess(
+  routerDir: string,
+  env: Record<string, string> = {},
+  routerRoot: string = ROUTER_ROOT,
+): Promise<RouterProcess> {
+  if (!existsSync(join(routerRoot, 'node_modules', 'tsx'))) {
+    throw new Error(
+      'router dependencies are missing — run `npm --prefix router install` from the repo root '
+      + '(the router tests spawn the real router; see docs/internals/music-sources.md)',
+    );
   }
   mkdirSync(routerDir, { recursive: true });
   const child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
-    cwd: ROUTER_ROOT,
+    cwd: routerRoot,
     env: { ...process.env, ROUTER_DIR: routerDir, PORT: '0', ROUTER_HOST: '127.0.0.1', ROUTER_POLL_MS: '200', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

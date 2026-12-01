@@ -39,9 +39,17 @@ const SUITES = [
   'analyzer_stem_provenance_test.py', // a stem window rewrite never leaves another recording's window (#2238)
 ];
 
+// SUBWAVE_TESTS_REQUIRE_PYTHON turns the no-python3 skip into a failure, for
+// CI and any env that must prove the Python suites ran. Binary values only:
+// 1/true/yes (any case) require it, everything else keeps the default skip.
+const REQUIRE_PYTHON = /^(1|true|yes)$/i.test(process.env.SUBWAVE_TESTS_REQUIRE_PYTHON ?? '');
 const probe = spawnSync('python3', ['--version'], { stdio: 'ignore' });
 if (probe.error || probe.status !== 0) {
-  console.log('skipped: python3 not on PATH');
+  if (REQUIRE_PYTHON) {
+    console.error('✗ python3 not on PATH and SUBWAVE_TESTS_REQUIRE_PYTHON is set — the Python suites cannot run');
+    process.exit(1);
+  }
+  console.log('skipped: python3 not on PATH (set SUBWAVE_TESTS_REQUIRE_PYTHON=1 to make this a failure, e.g. in CI)');
   process.exit(0);
 }
 
@@ -58,7 +66,10 @@ if (numpyProbe.status !== 0) {
     { stdio: 'inherit' },
   );
   if (install.error || install.status !== 0) {
-    console.error(`✗ could not install test dependency numpy==${NUMPY_VERSION}`);
+    rmSync(depsDir, { recursive: true, force: true });
+    console.error(`✗ could not install test dependency numpy==${NUMPY_VERSION} into a temp dir`);
+    console.error('  the pip install failed — offline, no pip, or an unsupported Python?');
+    console.error('  fix: python3 -m pip install numpy — the shim retries the pinned install on every run');
     process.exit(1);
   }
   pythonEnv.PYTHONPATH = pythonEnv.PYTHONPATH ? `${depsDir}:${pythonEnv.PYTHONPATH}` : depsDir;
