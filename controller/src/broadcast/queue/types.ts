@@ -130,6 +130,11 @@ export interface QueueItem {
   // Persist the one-label pass so retries/recovery cannot eat a second label
   // that belongs to the spoken text. Absent on legacy queue snapshots.
   introLabelChecked?: boolean;
+  // push() judged this script for another writing system (script-leak-policy)
+  // against the names its writer was handed, which a later render cannot see
+  // (they are not persisted). A render keeps it. Absent on legacy snapshots,
+  // which are judged on the station's names.
+  introScriptChecked?: boolean;
   introKind?: string;
   // Who WROTE introScript. Carried on the item because the line is rendered in
   // drainToLiquidsoap and aired in airIntro, both later than generation and
@@ -195,6 +200,14 @@ export interface QueueItem {
   transitionSfx?: string;
   startedAt?: string;
   endedAt?: string;
+  // Total ms this track spent frozen in completed idle pauses (#2403). Kept
+  // beside `startedAt` rather than mutating it so show-change detection,
+  // jingle-seam lookups, and play history keep the original air start time.
+  pausedMs?: number;
+  // ISO timestamp when an active idle pause froze this track (#2403). Cleared
+  // on resume and persisted in queue.json so a controller restart mid-pause
+  // keeps the pause origin.
+  pausedAt?: string | null;
   source?: string;
   // Effective cue points stamped at drain time. The pair-drain deadline math
   // uses cueOutSec - cueInSec: both are absolute file offsets, while startedAt

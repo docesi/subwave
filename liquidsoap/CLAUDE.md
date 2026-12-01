@@ -12,8 +12,8 @@
 6. The dead-air guard `fallback(id="music_safety", [music, emergency])`.
 7. The studio bed `add` (off: `bed_enabled = false`).
 8. The `smooth_add` ducks: `voice_queue` (`duck_voice`), `intro_queue` (`duck_intro`), `sfx_queue`. The voice and intro chains (`edge_fade`, `liq_amplify`, `mic_chain`) are parallel inputs that join here. The intro chain's innermost stage is the over-music ID's gain gate, `amplify(override=null, intro_overlay_gain, intro_queue)`, which is 1 for every ordinary clip.
-9. `idle_gate` (silence while idle, mounts stay up), then the limiter (20:1 at −1 dBFS) and the ICY metadata strip/insert.
-10. `make_stream_outputs()`: `/stream.mp3` always; Opus, FLAC and AAC each behind its own `liquidsoap_*_enabled.txt` (off by default); the hourly archive behind `archive_enabled` (off by default). Encoders need parse-time bitrates, so there is one branch per value in `SETTINGS_*_BITRATES` (`controller/src/schemas/settings.ts`): keep them in sync.
+9. `compress` limiter (20:1 at −1 dBFS) on `programme`, the pre-gate programme source; then `idle_gate` (silence while idle, mounts stay up — the archive taps `programme` and keeps recording the coast), then the ICY metadata strip/insert on the gated `radio`.
+10. `make_stream_outputs()`: `/stream.mp3` always; Opus, FLAC and AAC each behind its own `liquidsoap_*_enabled.txt` (off by default); the hourly archive behind `archive_enabled` (off by default), tapping `programme` so idle hours record programme, not silence. `idle_on`/`idle_off` write one `state/archive-idle/<unixtime>-<event>.json` marker per REAL transition only (idempotent commands, dir 0700, files 0600, fail-soft). Encoders need parse-time bitrates, so there is one branch per value in `SETTINGS_*_BITRATES` (`controller/src/schemas/settings.ts`): keep them in sync.
 
 ## Rules
 
@@ -65,6 +65,7 @@ Each one records a measured failure.
 
 **Outputs**
 - The Opus encoder is hard CBR (`vbr="none"`), never VBR or DTX (#2138). Icecast's `<burst-size>` is a byte count sized from the bitrate, and constrained VBR coded idle silence at 1.6 kbps, so after an idle pause a new listener's burst reached back past the pause into stale music: on the rig (Opus 96k, 22 s buffer), live music arrived 51.9 s after connecting following a 30 s pause, and 140.2 s after a 120 s one. CBR brought both to ~23 s, as MP3's. Ogg framing adds ~1%, so the burst runs a little under `bufferSeconds`. `controller/scripts/opus-cbr.test.ts` pins every branch.
+- The idle gate serves ~-86 dB dither (`idle_silence`), never `blank()`: Ogg-FLAC codes digital zeros at ~1.6 kbps, libogg then flushes no page for ~47 s, and Icecast's 10 s `source-timeout` drops `/stream.flac` in a ~51 s loop, so a would-be listener gets 404 and never wakes the station (#2444). Known limit: the dither codes at ~142 kbps (measured on 2.4.6) against a burst sized for ~900 kbps, so a FLAC client tuning in after an idle hears ~139 s of near-silence before the programme it woke. Louder dither would be audible. `controller/scripts/flac-idle-silence.test.ts` pins it.
 
 ## Testing
 

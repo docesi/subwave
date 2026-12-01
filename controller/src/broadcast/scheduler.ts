@@ -36,7 +36,6 @@ import { knownDurationSec } from './queue/pure.js';
 import { autoPlaylistShowLabel, createShowBuildTracker } from './auto-playlist-show.js';
 import { createAutoPlaylistRefresh, type RefreshResult } from './auto-playlist-refresh.js';
 import { coastContents, coastRepeats, HANDOVER_REASON_TEXT, onCoastHandover, type CoastContents, type HandoverReason } from './coast-handover.js';
-import { isIdle } from './stream-idle.js';
 import { noteCoastReloaded, noteCoastWritten } from './off-coast-policy.js';
 import { autoPlaylistRefreshCron, createAutoPlaylistRefreshRunner } from './auto-playlist-maintenance.js';
 import { reloadAutoPlaylist } from './liquidsoap-control.js';
@@ -108,10 +107,11 @@ async function tracksFromAlbums(albums: any[], perAlbum: number, max: number, ma
 }
 
 // Writes an M3U with mood-appropriate tracks for Liquidsoap's fallback source.
+// No idle deferral (#158): the archive records the programme through idle
+// windows, so the coast must keep refreshing or it drains into the emergency
+// loop overnight.
 const playlistRefresh = createAutoPlaylistRefresh({
-  isIdle,
-  build: canPublish => withTrace({ kind: 'auto-playlist' }, () => refreshAutoPlaylistInner(canPublish)),
-  onDeferred: () => queue.log('scheduler', 'Auto-playlist refresh deferred — programme idle-paused (coalescing until resume)'),
+  build: () => withTrace({ kind: 'auto-playlist' }, () => refreshAutoPlaylistInner()),
 });
 const autoPlaylistRefresh = createAutoPlaylistRefreshRunner(async () => {
   await refreshAutoPlaylist({ automatic: true });
@@ -222,7 +222,7 @@ onCacheChange(() => {
   void refreshAutoPlaylist({ automatic: true }).catch(err => queue.log('error', `Settings fallback refresh failed: ${err.message}`));
 });
 
-async function refreshAutoPlaylistInner(canPublish: () => boolean): Promise<RefreshResult> {
+async function refreshAutoPlaylistInner(): Promise<RefreshResult> {
   // Before any air history is read, so a play that ends mid-build counts as
   // after it for the handover check.
   const builtAt = Date.now();
@@ -671,12 +671,14 @@ async function refreshAutoPlaylistInner(canPublish: () => boolean): Promise<Refr
     });
   })];
   // Atomic replace, so a reload never reads a half-written playlist.
-  // A pause can land during catalogue work. Do not publish or send the
-  // telnet reload in that case; already-started work cannot be cancelled.
+  // A settings/show change can land during catalogue work. Do not publish or
+  // send the telnet reload in that case; already-started work cannot be
+  // cancelled. Idle is NOT a reason to hold the publish (#158): the archive
+  // records the programme through idle windows and needs a fresh coast.
   const currentContext = { ...ctx, at: new Date().toISOString() };
   const currentShow = settings.resolveActiveShow();
   const currentKey = autoPlaylistShowKey(currentShow ? { ...currentShow, preparationIdentity: preparationIdentity(currentContext) } : null);
-  if (!canPublish() || epoch !== autoPlaylistPolicyEpoch || policyKey !== autoPlaylistPolicyKey() || currentKey !== buildKey) {
+  if (epoch !== autoPlaylistPolicyEpoch || policyKey !== autoPlaylistPolicyKey() || currentKey !== buildKey) {
     if (currentKey !== buildKey) setTimeout(() => { void refreshAutoPlaylist({ automatic: true }).catch(err => queue.log('error', `Episode fallback refresh failed: ${err.message}`)); }, 0);
     return 'deferred';
   }

@@ -139,11 +139,10 @@ test('maintenance leaves talk, session and programme sequencing on their existin
   assert.match(scheduler, /cron\.schedule\('\*\/5 \* \* \* \*', overrideJanitor\);/);
 });
 
-test('idle periodic ticks coalesce with show changes into one latest-context resume build', async () => {
-  let idle = true;
+test('periodic ticks and show changes serialize into ordered builds', async () => {
   let show = 'first';
   const published: string[] = [];
-  const writer = createAutoPlaylistRefresh({ isIdle: () => idle, build: async () => {
+  const writer = createAutoPlaylistRefresh({ build: async () => {
     published.push(show);
     return 'refreshed';
   } });
@@ -153,19 +152,14 @@ test('idle periodic ticks coalesce with show changes into one latest-context res
   await runner.refreshScheduled();
   show = 'latest';
   await writer.request({ automatic: true });
-  await runner.refreshScheduled();
-  assert.deepEqual(published, []);
-  idle = false;
-  await writer.flushPending();
-  await writer.flushPending();
-  assert.deepEqual(published, ['latest']);
+  assert.deepEqual(published, ['first', 'latest']);
 });
 
 test('periodic admission sees active manual and queued show work without creating catch-up work', async () => {
   const first = deferred();
   const second = deferred();
   let starts = 0;
-  const writer = createAutoPlaylistRefresh({ isIdle: () => false, build: async () => {
+  const writer = createAutoPlaylistRefresh({ build: async () => {
     const gate = ++starts === 1 ? first : second;
     await gate.promise;
     return 'refreshed';
@@ -187,70 +181,67 @@ test('periodic admission sees active manual and queued show work without creatin
   assert.equal(starts, 2, 'both requested builds execute; skipped periodic ticks add no work');
 });
 
-test('a resume build blocks periodic work and a failed build releases admission for retry', async () => {
-  let idle = true;
+test('a failed automatic build stays pending and the resume flush retries it', async () => {
+  let fail = true;
   let starts = 0;
   const first = deferred();
-  const writer = createAutoPlaylistRefresh({ isIdle: () => idle, build: async () => {
-    if (++starts === 1) await first.promise;
+  const writer = createAutoPlaylistRefresh({ build: async () => {
+    if (++starts === 1) { await first.promise; if (fail) throw new Error('catalogue unavailable'); }
     return 'refreshed';
   } });
   const runner = createAutoPlaylistRefreshRunner(async () => {
     await writer.request({ automatic: true });
   }, writer.isBusy);
-  await writer.request({ automatic: true });
-  idle = false;
-  const resume = writer.flushPending();
-  assert.equal(await runner.refreshScheduled(), false);
-  const rejected = assert.rejects(resume, /catalogue unavailable/);
+  const rejected = assert.rejects(writer.request({ automatic: true }), /catalogue unavailable/);
   first.reject(new Error('catalogue unavailable'));
   await rejected;
   assert.equal(writer.isBusy(), false);
+  fail = false;
   assert.equal(await runner.refreshScheduled(), true);
   await writer.flushPending();
   assert.equal(starts, 2);
 });
 
-test('manual refresh bypasses idle while periodic work skips it and then defers', async () => {
-  let idle = true;
+test('manual refresh builds during an in-flight automatic one; periodic admission still sees the busy writer', async () => {
   let starts = 0;
   const first = deferred();
-  const writer = createAutoPlaylistRefresh({ isIdle: () => idle, build: async canPublish => {
-    assert.equal(canPublish(), true);
+  const writer = createAutoPlaylistRefresh({ build: async () => {
     if (++starts === 1) await first.promise;
     return 'refreshed';
   } });
   const runner = createAutoPlaylistRefreshRunner(async () => {
     await writer.request({ automatic: true });
   }, writer.isBusy);
+  const auto = writer.request({ automatic: true });
   const manual = writer.request({ automatic: false });
   assert.equal(await runner.refreshScheduled(), false);
   first.resolve();
-  await manual;
-  assert.equal(await runner.refreshScheduled(), true);
-  assert.equal(starts, 1, 'the idle periodic tick must not build');
-  idle = false;
-  await writer.flushPending();
-  assert.equal(starts, 2);
+  await Promise.all([auto, manual]);
+  assert.equal(starts, 2, 'both requested builds execute; skipped periodic ticks add no work');
 });
 
-test('idle automatic requests coalesce and resume builds only the latest context', async () => {
-  let idle = true;
-  let show = 'first';
+// #158: idle no longer gates the coast build — the archive records the
+// programme through idle windows and auto.m3u is its only music source, so an
+// automatic refresh during idle must run, never return 'deferred'.
+test('automatic refreshes are never deferred — idle is not a gate', async () => {
   const published: string[] = [];
-  let notices = 0;
-  const c = createAutoPlaylistRefresh({ isIdle: () => idle, onDeferred: () => { notices++; }, build: async () => { published.push(show); return 'refreshed'; } });
+  const c = createAutoPlaylistRefresh({ build: async () => { published.push('built'); return 'refreshed'; } });
+  assert.equal(await c.request({ automatic: true }), 'refreshed');
+  assert.equal(await c.request({ automatic: true }), 'refreshed');
+  assert.deepEqual(published, ['built', 'built']);
+});
+
+test('a build-level deferred result stays pending and flush rebuilds it', async () => {
+  let deferOnce = true;
+  const published: string[] = [];
+  const c = createAutoPlaylistRefresh({ build: async () => {
+    if (deferOnce) { deferOnce = false; return 'deferred'; }
+    published.push('resumed');
+    return 'refreshed';
+  } });
   assert.equal(await c.request({ automatic: true }), 'deferred');
-  show = 'second';
-  await c.request({ automatic: true });
-  show = 'latest';
   await c.flushPending();
-  assert.deepEqual(published, []);
-  idle = false;
-  await c.flushPending();
-  await c.flushPending();
-  assert.deepEqual(published, ['latest']);
-  assert.equal(notices, 1);
+  assert.deepEqual(published, ['resumed']);
 });
 
 
@@ -258,7 +249,7 @@ test('idle automatic requests coalesce and resume builds only the latest context
 test('failed refresh rejects but remains retryable on flush', async () => {
   let fail = true;
   const published: string[] = [];
-  const c = createAutoPlaylistRefresh({ isIdle: () => false, build: async () => {
+  const c = createAutoPlaylistRefresh({ build: async () => {
     if (fail) throw new Error('catalogue unavailable');
     published.push('retry');
     return 'refreshed';
@@ -269,23 +260,6 @@ test('failed refresh rejects but remains retryable on flush', async () => {
   assert.deepEqual(published, ['retry']);
 });
 
-test('idle entry during build suppresses publication and retains pending work', async () => {
-  let idle = false;
-  const published: string[] = [];
-  let first = true;
-  const c = createAutoPlaylistRefresh({ isIdle: () => idle, build: async canPublish => {
-    if (first) { idle = true; first = false; }
-    if (!canPublish()) return 'deferred';
-    published.push('resumed');
-    return 'refreshed';
-  } });
-  assert.equal(await c.request({ automatic: true }), 'deferred');
-  assert.deepEqual(published, []);
-  idle = false;
-  await c.flushPending();
-  assert.deepEqual(published, ['resumed']);
-});
-
 test('overlapping requests serialize writes and coalesce queued automatic work without losing it', async () => {
   let release!: () => void;
   let started!: () => void;
@@ -293,7 +267,7 @@ test('overlapping requests serialize writes and coalesce queued automatic work w
   const blocked = new Promise<void>(r => { release = r; });
   const published: string[] = [];
   let builds = 0;
-  const c = createAutoPlaylistRefresh({ isIdle: () => false, build: async () => {
+  const c = createAutoPlaylistRefresh({ build: async () => {
     if (++builds === 1) { started(); await blocked; }
     published.push(`build ${builds}`);
     return 'refreshed';
@@ -309,15 +283,16 @@ test('overlapping requests serialize writes and coalesce queued automatic work w
   assert.deepEqual(published, ['build 1', 'build 2', 'build 3']);
 });
 
-test('production rechecks idle before replacing watched file, and startup awaits adoption', () => {
+test('production rechecks policy before replacing watched file, and startup awaits adoption', () => {
   const start = scheduler.indexOf('async function refreshAutoPlaylistInner');
   assert.ok(start >= 0, 'refresh builder must exist');
   const inner = scheduler.slice(start);
-  const gate = inner.indexOf("if (!canPublish() || epoch !== autoPlaylistPolicyEpoch || policyKey !== autoPlaylistPolicyKey() || currentKey !== buildKey)");
+  const gate = inner.indexOf("if (epoch !== autoPlaylistPolicyEpoch || policyKey !== autoPlaylistPolicyKey() || currentKey !== buildKey)");
   const write = inner.indexOf('writeFileAtomicSync(config.liquidsoap.autoPlaylist');
   assert.ok(gate >= 0, 'pre-publication gate must exist');
   assert.ok(write >= 0, 'watched file publication must exist');
-  assert.ok(gate < write, 'idle recheck must precede publication');
+  assert.ok(gate < write, 'policy recheck must precede publication');
+  assert.ok(!inner.includes('canPublish'), 'idle no longer gates publication (#158)');
   const server = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8');
   // The resume hook still flushes the deferred refresh when the show is the same.
   assert.match(server, /await startStreamIdleMonitor\(async \(\{ showChanged \}\) => \{\s+if \(!showChanged\) return flushPendingAutoPlaylist\(\);/);
