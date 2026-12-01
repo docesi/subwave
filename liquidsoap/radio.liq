@@ -2806,9 +2806,11 @@ archive_idle_dir = "#{state_dir}/archive-idle"
 
 def write_archive_idle_marker(event) =
   try
-    # install -d is idempotent and pins 0700 on the marker dir; file.write
-    # honours the process umask, so chmod 0600 after the atomic rename.
-    process.run(timeout=5., "install -d -m 0700 #{process.quote(archive_idle_dir)}")
+    # install -d is idempotent and pins 0755 on the marker dir; file.write
+    # honours the process umask, so chmod 644 after the atomic rename.
+    # 0755/0644 because myceiver (a different unix user) reads the markers for
+    # episode-gap detection; DF decided 01.12. the markers carry no secrets.
+    process.run(timeout=5., "install -d -m 0755 #{process.quote(archive_idle_dir)}")
     marker_path = "#{archive_idle_dir}/#{int_of_float(time())}-#{event}.json"
     file.write(
       data=json.stringify(compact=true, { t = time(), event = event }),
@@ -2816,7 +2818,7 @@ def write_archive_idle_marker(event) =
       temp_dir=archive_idle_tmp_dir,
       marker_path
     )
-    process.run(timeout=5., "chmod 600 #{process.quote(marker_path)}")
+    process.run(timeout=5., "chmod 644 #{process.quote(marker_path)}")
   catch err do
     log(label="subwave", "archive-idle marker write failed (#{err})")
   end
