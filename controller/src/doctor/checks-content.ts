@@ -15,6 +15,7 @@ import { allowedForShow } from '../broadcast/show-allowlist.js';
 import { getSetupStatus } from '../setup/firstRun.js';
 import type { Finding, FixAction } from './types.js';
 import { dirSize, fmtBytes } from './util.js';
+import { diskWarnDecision, stateDirSpace } from '../util/disk-space.js';
 
 export async function checkContent(): Promise<Finding[]> {
   const out: Finding[] = [];
@@ -156,6 +157,21 @@ export async function checkStorage(): Promise<Finding[]> {
     status: 'ok',
     detail: `${fmtBytes(logs.bytes)} across ${logs.files} files`,
   });
+
+  // Free space on the state dir's volume (#161) — the archive-size finding
+  // above can't see a filling disk. statfs failure is a skip, not a warn.
+  const space = await stateDirSpace();
+  if (space) {
+    const low = diskWarnDecision(space.freeBytes, space.totalBytes) === 'warn';
+    out.push({
+      label: 'free space',
+      status: low ? 'warn' : 'ok',
+      detail: `${fmtBytes(space.freeBytes)} free of ${fmtBytes(space.totalBytes)}`,
+      hint: low ? 'The state volume is nearly full. Check archive retention (archive.retentionDays) and prune old day folders.' : undefined,
+    });
+  } else {
+    out.push({ label: 'free space', status: 'skip', detail: 'statfs unavailable' });
+  }
 
   return out;
 }
