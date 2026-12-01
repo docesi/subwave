@@ -82,8 +82,13 @@ echo "✓ Wrote playlist ${M3U_HOST}"
 # 2.4.5 it follows the inode the controller's atomic rewrites replace, so it is
 # deaf once the controller has written the file (#2008). The renders are
 # written by now, so a failed reload only warns.
+# The bind address is env-driven (radio.liq) and the expansion must happen
+# INSIDE the container — `compose exec` inherits the container's env, the
+# host running this script does not have SUBWAVE_TELNET_BIND_ADDR. Prod/byo
+# pin it to the radio-control address; dev's 0.0.0.0 is dialled as localhost;
+# the AIO/hand-run default is 127.0.0.1.
 reload_reply=$("${COMPOSE[@]}" exec -T broadcast timeout 5 bash -c \
-  'exec 3<>/dev/tcp/127.0.0.1/1234 && printf "jingles.reload\nquit\n" >&3 && cat <&3' \
+  'h=${SUBWAVE_TELNET_BIND_ADDR:-127.0.0.1}; [ "$h" = "0.0.0.0" ] && h=127.0.0.1; exec 3<>/dev/tcp/$h/1234 && printf "jingles.reload\nquit\n" >&3 && cat <&3' \
   2>/dev/null || true)
 if grep -q '^OK' <<< "$reload_reply"; then
   echo "✓ Mixer reloaded the playlist"

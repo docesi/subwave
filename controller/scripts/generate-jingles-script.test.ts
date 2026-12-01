@@ -69,7 +69,11 @@ test('the reload goes to the broadcast container, through the same compose files
   const reloads = calls.filter(c => c.includes(' exec -T broadcast '));
   assert.equal(reloads.length, 1);
   assert.ok(reloads[0].startsWith('compose -f docker-compose.yml exec -T broadcast timeout 5 bash -c '), reloads[0]);
-  assert.match(reloads[0], /\/dev\/tcp\/127\.0\.0\.1\/1234/);
+  // The dial address comes from the container's own env (compose exec inherits
+  // it): prod/byo bind the mixer telnet to the radio-control address, dev to
+  // 0.0.0.0 (normalised to localhost inside), AIO defaults to 127.0.0.1.
+  assert.match(reloads[0], /\/dev\/tcp\/\$h\/1234/);
+  assert.match(reloads[0], /SUBWAVE_TELNET_BIND_ADDR:-127\.0\.0\.1/);
   assert.match(reloads[0], /jingles\.reload/);
   assert.equal(calls.at(-1), reloads[0], 'the reload is the last thing the script does');
   assert.match(stdout, /✓ Mixer reloaded the playlist/);

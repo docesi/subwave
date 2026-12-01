@@ -93,6 +93,10 @@ services:
       # exactly as before. Named apart from STEMS_DIR on purpose: that one is a
       # HOST path and reaches the controller through `env_file: ./.env`.
       - SUBWAVE_STEMS_DIR=${STEMS_DIR:+/var/sub-wave/stems}
+      # Liquidsoap's telnet has no auth in 2.4.x, so radio.liq binds it to this
+      # container's radio-control address (SUBWAVE_TELNET_BIND_ADDR below) —
+      # only the controller, the network's other member, can reach the mixer.
+      - SUBWAVE_TELNET_BIND_ADDR=172.31.0.2
     extra_hosts:
       # Liquidsoap fetching Subsonic URLs that point at host services
       # (e.g. NAVIDROME_URL=http://host.docker.internal:4533).
@@ -101,6 +105,10 @@ services:
       - *state-mount
       - *stems-mount
       - ${STATE_DIR:-./state}/logs:/var/log/liquidsoap
+    networks:
+      default: {}
+      radio-control:
+        ipv4_address: 172.31.0.2
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:7702/status-json.xsl > /dev/null"]
       interval: 5s
@@ -165,6 +173,10 @@ services:
       # Per-container stats for the admin Stats panel, via the socket-proxy —
       # the controller never touches the raw Docker socket. Unset to disable.
       - DOCKER_HOST=tcp://docker-socket-proxy:2375
+      # The mixer's telnet listens on the radio-control network only (see
+      # broadcast's SUBWAVE_TELNET_BIND_ADDR). The `broadcast` hostname would
+      # resolve to the default-network address, where :1234 refuses.
+      - LIQUIDSOAP_HOST=172.31.0.2
     env_file:
       # All controller config (Navidrome creds, LLM keys, ADMIN_*, …). Unset
       # vars are simply absent — settings.json covers what the wizard manages.
@@ -174,6 +186,9 @@ services:
     volumes:
       - *state-mount
       - *stems-mount
+    networks:
+      default: {}
+      radio-control: {}
     # curl is in the controller image; /health is served at the router root.
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:7701/health > /dev/null"]
@@ -436,6 +451,17 @@ services:
       - *stems-mount
       # Persist the CLAP/Demucs HF cache across recreates.
       - analyzer-cache:/opt/analyzer/hf-cache
+
+networks:
+  # Mixer control plane: liquidsoap's telnet has no auth in 2.4.x, so access
+  # control is network membership — only broadcast and controller join. Both
+  # services stay on `default` for everything else (icecast, navidrome, …).
+  # Check `docker network ls` for a 172.31.0.0/24 clash before first deploy.
+  radio-control:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
 
 volumes:
   caddy-data:

@@ -86,8 +86,16 @@ services:
       # exactly as before. Named apart from STEMS_DIR on purpose: that one is a
       # HOST path and reaches the controller through `env_file: ./.env`.
       - SUBWAVE_STEMS_DIR=${STEMS_DIR:+/var/sub-wave/stems}
+      # Liquidsoap's telnet has no auth in 2.4.x, so radio.liq binds it to this
+      # container's radio-control address (SUBWAVE_TELNET_BIND_ADDR below) —
+      # only the controller, the network's other member, can reach the mixer.
+      - SUBWAVE_TELNET_BIND_ADDR=172.31.0.2
     ports:
       - "${BIND_ADDRESS:-0.0.0.0}:${ICECAST_PORT:-7702}:7702"
+    networks:
+      default: {}
+      radio-control:
+        ipv4_address: 172.31.0.2
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -152,6 +160,10 @@ services:
       # Admin Stats panel via the socket-proxy — the controller never touches
       # the raw Docker socket. Unset to disable.
       - DOCKER_HOST=tcp://docker-socket-proxy:2375
+      # The mixer's telnet listens on the radio-control network only (see
+      # broadcast's SUBWAVE_TELNET_BIND_ADDR). The `broadcast` hostname would
+      # resolve to the default-network address, where :1234 refuses.
+      - LIQUIDSOAP_HOST=172.31.0.2
     env_file:
       - ./.env
     extra_hosts:
@@ -160,6 +172,9 @@ services:
       # BIND_ADDRESS=127.0.0.1 keeps the admin API off the network when the
       # proxy is same-host (see header).
       - "${BIND_ADDRESS:-0.0.0.0}:${CONTROLLER_PORT:-7701}:7701"
+    networks:
+      default: {}
+      radio-control: {}
     volumes:
       - *state-mount
       - *stems-mount
@@ -399,6 +414,17 @@ services:
       - *state-mount
       - *stems-mount
       - analyzer-cache:/opt/analyzer/hf-cache
+
+networks:
+  # Mixer control plane: liquidsoap's telnet has no auth in 2.4.x, so access
+  # control is network membership — only broadcast and controller join. Both
+  # services stay on `default` for everything else (icecast, navidrome, …).
+  # Check `docker network ls` for a 172.31.0.0/24 clash before first deploy.
+  radio-control:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
 
 volumes:
   tts-heavy-chatterbox-cache:
