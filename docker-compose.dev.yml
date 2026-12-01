@@ -62,6 +62,10 @@ services:
       # exactly as before. Named apart from STEMS_DIR on purpose: that one is a
       # HOST path and reaches the controller through `env_file: ./.env`.
       - SUBWAVE_STEMS_DIR=${STEMS_DIR:+/var/sub-wave/stems}
+      # Same control-network pattern as prod/byo (JONO 159): the mixer telnet
+      # binds to this container's radio-control address, reachable only from
+      # the controller. Dev is not exempt — one shape across all three.
+      - SUBWAVE_TELNET_BIND_ADDR=172.31.0.2
     extra_hosts:
       # Liquidsoap fetching Subsonic URLs that point at host services.
       - "host.docker.internal:host-gateway"
@@ -73,6 +77,10 @@ services:
       - *state-mount
       - *stems-mount
       - ${STATE_DIR:-./state}/logs:/var/log/liquidsoap
+    networks:
+      default: {}
+      radio-control:
+        ipv4_address: 172.31.0.2
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:7702/status-json.xsl > /dev/null"]
       interval: 5s
@@ -132,8 +140,15 @@ services:
       # Admin Stats panel via the socket-proxy — the controller never touches
       # the raw Docker socket. Unset to disable.
       - DOCKER_HOST=tcp://docker-socket-proxy:2375
+      # The mixer's telnet listens on the radio-control network only (see
+      # broadcast's SUBWAVE_TELNET_BIND_ADDR); `broadcast` resolves to the
+      # default-network address, where the telnet port refuses.
+      - LIQUIDSOAP_HOST=172.31.0.2
     ports:
       - "7701:7701"
+    networks:
+      default: {}
+      radio-control: {}
     env_file:
       # All controller config (Navidrome creds, LLM keys, ADMIN_*, …). Unset
       # vars are simply absent — settings.json covers what the wizard manages.
@@ -339,6 +354,15 @@ services:
       - *state-mount
       - *stems-mount
       - analyzer-cache:/opt/analyzer/hf-cache
+
+networks:
+  # Mixer control plane, same as prod/byo: only broadcast and controller join.
+  # Check `docker network ls` for a 172.31.0.0/24 clash before first boot.
+  radio-control:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
 
 volumes:
   tts-heavy-chatterbox-cache:

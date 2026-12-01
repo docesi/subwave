@@ -7,9 +7,13 @@ settings.log.file := true
 settings.log.file.path := "/var/log/liquidsoap/radio.log"
 
 # Telnet server — the controller's only channel into the mixer (restart, skip,
-# stream/idle gates). Container-private network only; not exposed to the host.
+# stream/idle gates). Liquidsoap 2.4.x has no telnet auth, so the bind address
+# IS the access control: the compose stack sets SUBWAVE_TELNET_BIND_ADDR to the
+# broadcast container's address on the radio-control network, which only the
+# controller also joins. Unset, it falls back to localhost — the fail-safe for
+# the AIO single-container image and any hand-run mixer.
 settings.server.telnet := true
-settings.server.telnet.bind_addr := "0.0.0.0"
+settings.server.telnet.bind_addr := environment.get(default="127.0.0.1", "SUBWAVE_TELNET_BIND_ADDR")
 settings.server.telnet.port := 1234
 
 # Active station's state dir, exported as SUBWAVE_STATE_DIR by the container
