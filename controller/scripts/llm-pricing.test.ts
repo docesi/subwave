@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
-import test, { type TestContext } from 'node:test';
+import test, { beforeEach, type TestContext } from 'node:test';
 import { listen } from './test-utils/http.js';
 
 for (const k of ['OPENAI_BASE_URL', 'ANTHROPIC_BASE_URL']) delete process.env[k];
@@ -10,6 +10,14 @@ const {
   MAX_BYTES, REFRESH_MS, _setPricingClockForTests, cacheSource, loadLlmPricing, lookupPrice, parseCatalogue, pricingIndex, refreshPricing,
 } = await import('../src/llm-pricing.js');
 const { estimateCost, summarizeLlm } = await import('../src/stats.js');
+
+// The module keeps state across tests (the injected clock, the loaded index,
+// the pending-refresh flag). Clearing the clock before every test means a
+// predecessor that died mid-test cannot leak a fake "two days later" into the
+// next one's refresh gate.
+beforeEach(() => {
+  _setPricingClockForTests(null);
+});
 
 const fixture = readFileSync(new URL('./fixtures/models-dev-api.json', import.meta.url), 'utf8');
 const cacheFile = `${process.env.STATE_DIR}/llm-pricing.json`;
@@ -39,8 +47,12 @@ function summaryUsd(...models: string[]) {
 
 const DAY_OLD = (Date.now() - REFRESH_MS) / 1000 - 60;
 
+// 10 s budget: the suite shares the host with other jobs, and a 2 s cap made
+// a loaded box's background refresh look like a logic failure. settle() stays
+// a fixed 100 ms on purpose — it only proves a negative (no extra fetch),
+// which no condition can poll for.
 async function until(done: () => boolean) {
-  for (let i = 0; i < 200 && !done(); i++) await new Promise(r => setTimeout(r, 10));
+  for (let i = 0; i < 1000 && !done(); i++) await new Promise(r => setTimeout(r, 10));
   assert.ok(done(), 'timed out waiting');
 }
 
@@ -184,6 +196,15 @@ test('a fresh cache from another URL is replaced by the first cloud call', async
   summaryUsd('anthropic:claude-haiku-5-5');
   await until(() => server.hits() === 1);
   await until(() => haikuUsd() === 0.15);
+  // refreshPricing sets the index before its atomic cache write lands, so the
+  // file must be polled too — reading it after the price alone races the write.
+  await until(() => {
+    try {
+      return JSON.parse(readFileSync(cacheFile, 'utf8')).source === cacheSource(url);
+    } catch {
+      return false;
+    }
+  });
   const cached = readFileSync(cacheFile, 'utf8');
   assert.equal(JSON.parse(cached).source, cacheSource(url));
   assert.doesNotMatch(cached, /127\.0\.0\.1|mirror/);
@@ -286,7 +307,14 @@ test('a cloud call without a cache fetches once in the background, however often
   await until(() => summaryUsd('anthropic:claude-haiku-5-5') === 0.15);
   await settle();
   assert.equal(server.hits(), 1);
-  assert.equal(JSON.parse(readFileSync(cacheFile, 'utf8')).catalogue.anthropic.models['claude-haiku-5-5'].cost.input, 0.1);
+  // Same index-before-cache-write race as above: poll the file, not the price.
+  await until(() => {
+    try {
+      return JSON.parse(readFileSync(cacheFile, 'utf8')).catalogue.anthropic.models['claude-haiku-5-5'].cost.input === 0.1;
+    } catch {
+      return false;
+    }
+  });
 });
 
 test('a cloud call with a day-old cache fetches once; a fresher cache never does', async (t) => {
