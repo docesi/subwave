@@ -21,7 +21,13 @@
 // resolved once at boot and a station switch restarts the process — and
 // the warn line carries STATE_DIR, which names the station dir in
 // multi-station installs. Revisit if a process ever serves multiple
-// stations (JONO 171).
+// stations (JONO 171). Accepted edge: N controller processes on one
+// volume each warn independently — N processes produce N warn lines;
+// cross-process dedup is out of scope (JONO 172(6)).
+
+// Leaf module: imports only node: builtins and ../config.js. backup/ and
+// broadcast/ must never be imported here — they sit above this module in
+// the dependency graph and would close a cycle (JONO 172(3)).
 
 import { statfs } from 'node:fs/promises';
 import { STATE_DIR } from '../config.js';
@@ -39,6 +45,8 @@ export interface StateDirSpace {
   totalBytes: number;
 }
 
+// An injected probe replaces probeStateDirSpace wholesale, including its
+// 10 s timeout — callers must pass a probe that always resolves (JONO 172(1)).
 export type SpaceProbe = () => Promise<StateDirSpace | null>;
 
 async function probeStateDirSpace(): Promise<StateDirSpace | null> {

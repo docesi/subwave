@@ -161,7 +161,7 @@ export async function checkStorage(spaceProbe?: SpaceProbe): Promise<Finding[]> 
   // Free space on the state dir's volume (#161) — the archive-size finding
   // above can't see a filling disk. statfs failure is a skip, not a warn.
   const space = await stateDirSpace(spaceProbe);
-  if (space) {
+  if (space && Number.isFinite(space.freeBytes) && Number.isFinite(space.totalBytes)) {
     const low = diskWarnDecision(space.freeBytes, space.totalBytes) === 'warn';
     out.push({
       label: 'free space',
@@ -170,7 +170,12 @@ export async function checkStorage(spaceProbe?: SpaceProbe): Promise<Finding[]> 
       hint: low ? 'The state volume is nearly full. Check archive retention (archive.retentionDays) and prune old day folders.' : undefined,
     });
   } else {
-    out.push({ label: 'free space', status: 'skip', detail: 'statfs unavailable' });
+    // statfs answered but the data was unusable — don't claim it didn't answer.
+    out.push({
+      label: 'free space',
+      status: 'skip',
+      detail: space == null ? 'statfs unavailable' : 'probe returned non-finite values',
+    });
   }
 
   return out;
