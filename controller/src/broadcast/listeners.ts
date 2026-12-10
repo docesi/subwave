@@ -11,6 +11,7 @@ import { fetchWithTimeout } from '../util/fetch-timeout.js';
 
 let lastCount: number | null = null;        // null = unknown (not yet polled, or this poll failed)
 let lastGoodCount: number | null = null;    // last count actually read from Icecast; null until the first success
+let lastListenerSampleAt: number | null = null;
 let peakSeen = 0;                            // running max of the deduped count this process run
 let consecutiveStatusFailures = 0;          // resets to 0 on every successful poll
 let lastMp3Start: string | null = null;     // mp3MountStart() of the last committed poll; null if it failed
@@ -187,6 +188,7 @@ async function pollCount(persistHistory: boolean) {
 
     lastCount = current;
     lastGoodCount = current;
+    lastListenerSampleAt = performance.now();
     lastMp3Start = mp3MountStart(icestats);
     peakSeen = Math.max(peakSeen, current);
     lastStatus = { online, listeners: { current, peak: peakSeen }, bitrate, sampleRate, channels };
@@ -235,6 +237,15 @@ export function presentListeners(): number | null {
   return typeof lastCount === 'number' && Number.isFinite(lastCount) && lastCount > 0
     ? lastCount
     : null;
+}
+
+export function lastSampleAt(): number | null { return lastListenerSampleAt; }
+export function listenerSampleFresh(sampleAt: number | null, now = performance.now()): boolean {
+  const ageMs = sampleAt === null ? NaN : now - sampleAt;
+  return ageMs >= 0 && ageMs <= 15000;
+}
+export function freshPresentListeners(now = performance.now()): boolean {
+  return presentListeners() !== null && listenerSampleFresh(lastListenerSampleAt, now);
 }
 
 // Offline + 0/0 until the first successful poll.

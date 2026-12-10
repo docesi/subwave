@@ -56,7 +56,7 @@ import { TRANSITION_EFFECTS, type TransitionEffect } from '../settings/vocab.js'
 import type { MixDropReason } from '../schemas/transitions.js';
 import { logEvent } from '../observability/events.js';
 import { recordPlaybackFailure } from '../observability/playback-failures.js';
-import { djCallsAllowed, presentListeners } from './listeners.js';
+import { djCallsAllowed, freshPresentListeners, presentListeners } from './listeners.js';
 import { trackLineVoiceAllowed } from './voice-policy.js';
 import { speakClockAllowed, stationIdDaypartDrifted, stationIdDaypartStamp } from './clock-policy.js';
 import { standInToken } from './stand-in-policy.js';
@@ -480,6 +480,7 @@ class Queue {
   _deadlinePickAt = 0;          // last deadline-pick ATTEMPT (ms epoch) — failure-retry cooldown, see maybeDeadlinePick
   _coastHandover = createHandoverEdge(); // armed by a queued track starting, fired by the first moment picking stops (#1975, #1992)
   _pendingVoice: PendingVoice | null = null; // one boundary-deferred segment awaiting the next track start — see announceAtNextTrack
+  private skillCronBoundary: ((occupied: boolean) => void) | null = null;
   _handoffBoundaryTimer: NodeJS.Timeout | null = null;
   _handoffGenerationTimer: NodeJS.Timeout | null = null;
   _lengthDropped = new WeakSet<QueueItem>();
@@ -3345,6 +3346,8 @@ class Queue {
     return p ? { kind: p.kind, queuedAt: p.t } : null;
   }
 
+  setSkillCronBoundary(handler: ((occupied: boolean) => void) | null) { this.skillCronBoundary = handler; }
+
   // Discard a scheduled-but-unaired deferred segment. A mic-pass supersedes an
   // ident: sign-off + greeting name the station, the outgoing show and the
   // incoming one, so an ident in front of it is three spoken segments in a row
@@ -3527,6 +3530,10 @@ class Queue {
           `Holding ${p.kind} — vocals enter "${np?.title || 'the incoming track'}" at ${Math.round(Number(runwayMs) / 1000)}s, inside this ${Math.round(clipMs / 1000)}s segment`);
         return;
       }
+    }
+    if (p.kind === 'news' && !freshPresentListeners()) {
+      this.dropPendingVoice('listener sample expired before air');
+      return;
     }
     this._pendingVoice = null;
     if (p.kind === 'handoff') {
@@ -4065,6 +4072,7 @@ class Queue {
     this._tracksSinceJingle++;
     this._tracksSinceOverlay++;
     const incoming = this.upcoming[this.matchUpcomingIndex(np)];
+    const boundaryOccupied = !!this._pendingVoice || !!(incoming?.introScript || incoming?.introWav || incoming?.bedded);
     const timestampMs = Number(np.timestamp) * 1000;
     this._overlayBoundary = {
       at: Number.isFinite(timestampMs) && timestampMs > 0 ? timestampMs : Date.now(),
@@ -4080,6 +4088,7 @@ class Queue {
     // this call's first await. Fire-and-forget for the same reason as airIntro:
     // must not stall the watcher tick.
     void this.airPendingVoice(np);
+    this.skillCronBoundary?.(boundaryOccupied);
 
     // Snapshot the outgoing track BEFORE the history roll mutates `this.current`
     // — scrobble.onTrackEvent below needs the previous play + its start time
