@@ -27,9 +27,15 @@ process.env.STATE_DIR = root;
 
 const settings = await import('../src/settings.js');
 const { queue } = await import('../src/broadcast/queue.js');
-const { skillCronTalkClaim, speakSkillCron } = await import('../src/broadcast/scheduler.js');
+const { skillCronTalkClaim, speakSkillCron, syncSkillCrons, skillCronRetryWindowOpen } = await import('../src/broadcast/scheduler.js');
 const { currentTalkAir, inTalkAirScope, scheduledTalkAir, suppressScheduledSpeechDuringHandoff } =
   await import('../src/broadcast/talk-air.js');
+const listeners = await import('../src/broadcast/listeners.js');
+const registry = await import('../src/skills/registry.js');
+const cron = (await import('node-cron')).default;
+const { config } = await import('../src/config.js');
+const { writeSilentWav } = await import('../src/audio/wav-silence.js');
+const store = await import('../src/settings/store.js');
 
 const clip = (text: string) => [{ text, wavPath: join(root, `${text}.wav`), persona: null, meta: {} }];
 
@@ -99,6 +105,124 @@ test('with the switch off a cron fire takes no claim', async () => {
   let claim: unknown = 'unset';
   await speakSkillCron('news', 'immediate', async () => { claim = skillCronTalkClaim(); });
   assert.equal(claim, null);
+});
+
+test('registered news cron retries after banter with fresh listeners', async t => {
+  let mono = 100;
+  t.mock.method(performance, 'now', () => mono);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 10, 6, 30) });
+  const { setStationTimezone } = await import('../src/time.js');
+  setStationTimezone('UTC');
+  assert.equal(skillCronRetryWindowOpen(new Date(), new Date(Date.now() + 8 * 60_000 + 59_999)), true,
+    '38:59.999 is inside station-id’s retry window');
+  assert.equal(skillCronRetryWindowOpen(new Date(), new Date(Date.now() + 9 * 60_000)), false,
+    '39:00 closes the window');
+  assert.equal(listeners.listenerSampleFresh(100, 15_100), true, '15000 ms is fresh');
+  assert.equal(listeners.listenerSampleFresh(100, 15_101), false, '15001 ms is stale');
+  assert.equal(listeners.listenerSampleFresh(100, 99), false, 'future sample is invalid');
+
+  const oldFetch = globalThis.fetch;
+  const oldPending = queue._pendingVoice;
+  t.after(() => {
+    listeners.setStreamIdle(false);
+    registry.replaceLoadedCapabilities([]);
+    syncSkillCrons();
+    queue._pendingVoice = oldPending;
+    globalThis.fetch = oldFetch;
+    setStationTimezone('');
+  });
+  const boundaryEvents: boolean[] = [];
+  const fires: boolean[] = [];
+  const airCalls: string[] = [];
+  let latestFireIsRetry = false;
+  let expireDuringRender = false;
+  let finishRetry!: () => void;
+  const retryDone = new Promise<void>(resolve => { finishRetry = resolve; });
+  const listenerCount = 1;
+  globalThis.fetch = async (input: string | URL | Request) => {
+    assert.equal(String(input), config.icecast.statusUrl);
+    return new Response(JSON.stringify({ icestats: { source: [{ listenurl: '/stream.mp3', listeners: listenerCount }] } }));
+  };
+  const wav = join(root, 'sample.wav');
+  await writeSilentWav(wav, 1000);
+  t.mock.method(queue, '_speak', async () => wav);
+  t.mock.method(queue, 'persist', () => {});
+  t.mock.method(queue, 'persistRecentPlays', () => {});
+  t.mock.method(queue, 'runPickCycle', () => {});
+  t.mock.method(queue, '_airVoice', async (_target: string, _path: string, text: string) => {
+    airCalls.push(text);
+    return { voiceId: text, clipMs: 1000, aired: Promise.resolve(Date.now()) } as never;
+  });
+  t.mock.method(queue, 'onSpoken', async () => true);
+  registry.replaceLoadedCapabilities([{ kind: 'news', skill: 'news', seeded: true, cronExpression: '0 0 0 1 1 *' } as never]);
+  store.setCache({ ...settings.get(), djTalkOnlyBetweenTracks: true });
+  setStationTimezone('UTC');
+  const beforeCrons = new Set(cron.getTasks().values());
+  syncSkillCrons({
+    context: async () => ({ at: new Date().toISOString() } as never),
+    onFire: (_kind, retry) => { fires.push(retry); latestFireIsRetry = retry; },
+    onBoundary: occupied => boundaryEvents.push(occupied),
+    run: async () => {
+      if (expireDuringRender) mono += 16_001;
+      await queue.announce('A fresh headline', 'news');
+      if (latestFireIsRetry) finishRetry();
+      return {} as never;
+    },
+  });
+  const task = [...cron.getTasks().values()].find(x => !beforeCrons.has(x));
+  assert.ok(task, 'news cron is registered in node-cron');
+
+  await listeners.probeListenerCount();
+  assert.equal(listeners.lastSampleAt(), mono, 'successful poll stamps the monotonic sample time');
+  mono += 16_001;
+  await task.execute();
+  assert.deepEqual(fires, [false]);
+  assert.equal(airCalls.length, 0, 'a stale positive sample is rejected before generation');
+  queue.onTrackStarted({ title: 'stale-boundary', artist: 'test', timestamp: Date.now() / 1000 } as never);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fires.length, 1, 'a stale sample cannot create a later retry');
+
+  mono += 1;
+  await listeners.probeListenerCount();
+  expireDuringRender = true;
+  await task.execute();
+  expireDuringRender = false;
+  assert.equal(queue.pendingVoiceTalk()?.kind, 'news', 'the fresh scheduler sample reaches the queue');
+  queue.onTrackStarted({ title: 'news-expired-before-air', artist: 'test', timestamp: Date.now() / 1000 } as never);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(airCalls.length, 0, 'a sample that expires while queued is dropped at the air gate');
+  assert.equal(queue.pendingVoiceTalk(), null, 'the expired item is dropped rather than held again');
+
+  mono += 1;
+  listeners.setStreamIdle(true);
+  await listeners.probeListenerCount();
+  await task.execute();
+  assert.equal(fires.length, 3);
+  queue.onTrackStarted({ title: 'no-listener-boundary', artist: 'test', timestamp: Date.now() / 1000 } as never);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fires.length, 3, 'nobody listening is not retried');
+  listeners.setStreamIdle(false);
+
+  mono += 1;
+  await listeners.probeListenerCount();
+  queue.holdForNextTrack('banter', [{ text: 'banter line', wavPath: wav, persona: null, meta: {} }]);
+  await task.execute();
+  assert.deepEqual(fires, [false, false, false, false]);
+  const track = (title: string) => ({ title, artist: 'test', timestamp: Date.now() / 1000 } as never);
+  queue.onTrackStarted(track('banter-boundary'));
+  await new Promise(resolve => setImmediate(resolve));
+  queue.onTrackStarted(track('free-boundary-a'));
+  queue.onTrackStarted(track('free-boundary-b'));
+  await retryDone;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(boundaryEvents.slice(-3), [true, false, false]);
+  assert.equal(fires.filter(Boolean).length, 1, 'only one actual free boundary retries the registered task callback');
+  assert.equal(queue.pendingVoiceTalk()?.kind, 'news', 'the retry reserves the next boundary through queue.announce');
+  queue.onTrackStarted(track('news-air-boundary'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(airCalls.filter(text => text === 'A fresh headline').length, 1,
+    'one registered retry produces one spoken headline');
+
 });
 
 test.after(async () => {

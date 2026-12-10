@@ -53,8 +53,8 @@ import { createStationIdPicker } from './station-ident.js';
 import { VERBATIM_META } from './prompt-memory.js';
 import { scheduledTalkAir, talkOnlyBetweenTracks, withTalkAir } from './talk-air.js';
 import { mayReplacePendingTalk, type PendingTalk } from './queue/kinds.js';
-import { talkTickPlan, type TalkAir, type TalkKind, type TalkPlan } from './talk-scheduler.js';
-import { djCallsAllowed } from './listeners.js';
+import { talkTickPlan, talkMinute, talkSlot, openMinuteFor, windowEndMinute, type TalkAir, type TalkKind, type TalkPlan } from './talk-scheduler.js';
+import { djCallsAllowed, freshPresentListeners } from './listeners.js';
 import { autoVoiceAllowed } from './voice-policy.js';
 import { optionalSegmentsAllowed } from './dj-budget.js';
 import { agenticTick, skillCatalog, runCapability } from '../skills/_agent.js';
@@ -1436,6 +1436,24 @@ async function scheduledBackupTick() {
 // eligibility rules. Both are re-read at FIRE time, not at registration.
 // Rebuilt on every syncSkillCrons() call.
 const skillCronTasks = new Map<string, ScheduledTask>();
+const skillCronRetryCallbacks = new Map<string, (retry: boolean) => Promise<void>>();
+let pendingNewsRetry: Date | null = null;
+
+export function skillCronRetryWindowOpen(startedAt: Date, now = new Date()): boolean {
+  const row = talkSlot('station-id');
+  const startedMinute = talkMinute(startedAt);
+  const slot = openMinuteFor(row, startedMinute);
+  const nowMinute = talkMinute(now);
+  return slot !== null && stationHourKey(startedAt) === stationHourKey(now) && nowMinute >= startedMinute
+    && nowMinute + (now.getSeconds() + now.getMilliseconds() / 1000) / 60 < windowEndMinute(row, slot);
+}
+
+type SkillCronSyncOptions = {
+  run?: typeof runCapability;
+  context?: typeof getFullContext;
+  onFire?: (kind: string, retry: boolean) => void;
+  onBoundary?: (occupied: boolean) => void;
+};
 
 // One cron fire at a time once fires are placed between tracks: the skill that
 // owns the boundary and when it claimed it. A cron timer has no row in the slot
@@ -1550,11 +1568,22 @@ export function skillCronEligibility(cap: any, enabled: Record<string, boolean |
   });
 }
 
-export function syncSkillCrons() {
+export function syncSkillCrons(options: SkillCronSyncOptions = {}) {
   // destroy(), not stop(): node-cron 4 keeps tasks in a process-global registry
   // and stop() only halts firing, leaking one dead task per skill per save.
   for (const task of skillCronTasks.values()) task.destroy();
   skillCronTasks.clear();
+  skillCronRetryCallbacks.clear();
+  pendingNewsRetry = null;
+  queue.setSkillCronBoundary((occupied) => {
+    options.onBoundary?.(occupied);
+    const startedAt = pendingNewsRetry;
+    if (!startedAt) return;
+    if (!skillCronRetryWindowOpen(startedAt)) { pendingNewsRetry = null; return; }
+    if (occupied) return;
+    pendingNewsRetry = null;
+    void skillCronRetryCallbacks.get('news')?.(true);
+  });
   for (const cap of loadedCapabilities()) {
     const expr: string | undefined = cap.cronExpression;
     if (!expr) continue;
@@ -1563,7 +1592,8 @@ export function syncSkillCrons() {
       continue;
     }
     const tz = getStationTimezone();
-    const task = cron.schedule(expr, async () => {
+    const fire = async (retry = false) => {
+      options.onFire?.(cap.kind, retry);
       // Placement is read once, at the fire: speakSkillCron's boundary claim
       // and the scope announce() will see must agree.
       const air = scheduledTalkAir();
@@ -1578,6 +1608,7 @@ export function syncSkillCrons() {
           queue.log('scheduler', `[skills] cron "${cap.kind}" stood down — ${gated}`);
           return;
         }
+        if (cap.kind === 'news' && !freshPresentListeners()) return;
         // Same enabled + persona-allowlist rules the autonomous director applies,
         // logged rather than silent — a stood-down cron leaves no other trace.
         const now = new Date();
@@ -1587,22 +1618,32 @@ export function syncSkillCrons() {
           settings.get().skills?.enabled || {},
           host,
           guests,
-          preparationSkillAt(await getFullContext()),
+          preparationSkillAt(await (options.context || getFullContext)()),
         );
         if (!eligible.allowed) {
           queue.log('scheduler', `[skills] cron "${cap.kind}" stood down — ${eligible.reason}`);
           return;
         }
+        const pending = queue.pendingVoiceTalk();
+        const retryableHold = pending && (pending.kind === 'banter' || pending.kind === 'host-talk' || !!queue._pendingVoice?.hostSpeech);
+        if (!retry && cap.kind === 'news' && air === 'next-track' && retryableHold && !pendingNewsRetry) {
+          const startedAt = new Date();
+          if (skillCronRetryWindowOpen(startedAt, startedAt)) pendingNewsRetry = startedAt;
+          else queue.log('scheduler', '[skills] news cron stood down — its station-id retry window is closed');
+          return;
+        }
         await speakSkillCron(cap.kind, air, () =>
           withTrace({ kind: 'segment' }, async () => {
-            const ctx = await prepareEpisodeContext(await getFullContext());
-            await runCapability(cap.kind, ctx, { automaticHostSpeech: true });
+            const ctx = await prepareEpisodeContext(await (options.context || getFullContext)());
+            await (options.run || runCapability)(cap.kind, ctx, { automaticHostSpeech: true });
           }),
         );
       } catch (err: any) {
         queue.log('error', `[skills] cron "${expr}" skill "${cap.kind}" failed: ${err.message}`);
       }
-    }, { timezone: tz });
+    };
+    skillCronRetryCallbacks.set(cap.kind, fire);
+    const task = cron.schedule(expr, () => fire(false), { timezone: tz });
     skillCronTasks.set(cap.kind, task);
     queue.log('scheduler', `[skills] "${cap.kind}" cron registered: ${expr} (tz: ${tz})`);
   }
