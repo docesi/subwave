@@ -3588,6 +3588,7 @@ class Queue {
             onQueued: q => this.onQueued(q, segs[index]),
           })),
           {
+            beforeWrite: () => p.kind !== 'news' || freshPresentListeners(),
             onFirstWritten: airSfxOnce,
             onWriteError: err => this.log('error', `Air pending voice failed: ${(err as Error).message}`),
           },
@@ -3604,7 +3605,9 @@ class Queue {
           const seg = segFor(clip);
           const handoff = await this._airVoice(config.liquidsoap.introFile, clip.wavPath, clip.text, voiceGainDb(p.kind, clip.persona), {
             onQueued: q => this.onQueued(q, seg),
+            beforeWrite: () => p.kind !== 'news' || freshPresentListeners(),
           });
+          if (!handoff) break;
           completions.push(this.onSpoken(handoff, seg));
           await airSfxOnce();
         } catch (err) {

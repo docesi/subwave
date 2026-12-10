@@ -134,6 +134,7 @@ test('registered news cron retries after banter with fresh listeners', async t =
   const boundaryEvents: boolean[] = [];
   const fires: boolean[] = [];
   const airCalls: string[] = [];
+  let expireDuringVoiceWait = false, handoffsWritten = 0, spokenCalls = 0;
   let latestFireIsRetry = false;
   let expireDuringRender = false;
   let finishRetry!: () => void;
@@ -149,11 +150,14 @@ test('registered news cron retries after banter with fresh listeners', async t =
   t.mock.method(queue, 'persist', () => {});
   t.mock.method(queue, 'persistRecentPlays', () => {});
   t.mock.method(queue, 'runPickCycle', () => {});
-  t.mock.method(queue, '_airVoice', async (_target: string, _path: string, text: string) => {
+  t.mock.method(queue, '_airVoice', async (_target: string, _path: string, text: string, _gain?: number, options?: { beforeWrite?: () => boolean }) => {
+    if (expireDuringVoiceWait) { expireDuringVoiceWait = false; await Promise.resolve(); mono += 16_001; }
+    if (options?.beforeWrite && !options.beforeWrite()) return null as never;
+    handoffsWritten++;
     airCalls.push(text);
     return { voiceId: text, clipMs: 1000, aired: Promise.resolve(Date.now()) } as never;
   });
-  t.mock.method(queue, 'onSpoken', async () => true);
+  t.mock.method(queue, 'onSpoken', async () => { spokenCalls++; return true; });
   registry.replaceLoadedCapabilities([{ kind: 'news', skill: 'news', seeded: true, cronExpression: '0 0 0 1 1 *' } as never]);
   store.setCache({ ...settings.get(), djTalkOnlyBetweenTracks: true });
   setStationTimezone('UTC');
@@ -171,6 +175,7 @@ test('registered news cron retries after banter with fresh listeners', async t =
   });
   const task = [...cron.getTasks().values()].find(x => !beforeCrons.has(x));
   assert.ok(task, 'news cron is registered in node-cron');
+  const track = (title: string) => ({ title, artist: 'test', timestamp: Date.now() / 1000 } as never);
 
   await listeners.probeListenerCount();
   assert.equal(listeners.lastSampleAt(), mono, 'successful poll stamps the monotonic sample time');
@@ -194,21 +199,36 @@ test('registered news cron retries after banter with fresh listeners', async t =
   assert.equal(queue.pendingVoiceTalk(), null, 'the expired item is dropped rather than held again');
 
   mono += 1;
+  await listeners.probeListenerCount();
+  assert.equal(listeners.listenerSampleFresh(listeners.lastSampleAt(), mono), true, 'sample is fresh at the queue check');
+  expireDuringVoiceWait = true;
+  await task.execute();
+  const firesBeforeWriteWaitBoundary = fires.length;
+  queue.onTrackStarted(track('news-expired-during-voice-wait'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(handoffsWritten, 0, 'freshness is checked again after the voice-chain/jingle wait');
+  assert.equal(airCalls.length, 0);
+  assert.equal(spokenCalls, 0, 'a rejected write is not recorded as spoken');
+  assert.equal(queue.pendingVoiceTalk(), null);
+  queue.onTrackStarted(track('news-after-expired-write'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fires.length, firesBeforeWriteWaitBoundary, 'a final-write drop is not retried');
+
+  mono += 1;
   listeners.setStreamIdle(true);
   await listeners.probeListenerCount();
   await task.execute();
-  assert.equal(fires.length, 3);
+  assert.equal(fires.length, 4);
   queue.onTrackStarted({ title: 'no-listener-boundary', artist: 'test', timestamp: Date.now() / 1000 } as never);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(fires.length, 3, 'nobody listening is not retried');
+  assert.equal(fires.length, 4, 'nobody listening is not retried');
   listeners.setStreamIdle(false);
 
   mono += 1;
   await listeners.probeListenerCount();
   queue.holdForNextTrack('banter', [{ text: 'banter line', wavPath: wav, persona: null, meta: {} }]);
   await task.execute();
-  assert.deepEqual(fires, [false, false, false, false]);
-  const track = (title: string) => ({ title, artist: 'test', timestamp: Date.now() / 1000 } as never);
+  assert.deepEqual(fires, [false, false, false, false, false]);
   queue.onTrackStarted(track('banter-boundary'));
   await new Promise(resolve => setImmediate(resolve));
   queue.onTrackStarted(track('free-boundary-a'));
